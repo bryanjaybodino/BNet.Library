@@ -21,6 +21,10 @@ namespace BNet.WebSocket.Server
         public HashSet<string> Rooms { get; } = new HashSet<string>();
         public SemaphoreSlim WriteLock { get; } = new SemaphoreSlim(1, 1);
         public bool IsAlive { get; set; } = true;
+
+        // AUTO-HEAL: used by the keep-alive loop
+        public bool IsWebSocket { get; set; } = false;
+        public DateTime LastActivity { get; set; } = DateTime.UtcNow;
     }
 
     public class Connection : EventHandlers
@@ -34,6 +38,13 @@ namespace BNet.WebSocket.Server
 
         public DateTime StartTime { get; private set; }
         public int TotalConnectionsHandled { get; private set; } = 0;
+
+        // AUTO-HEAL settings
+        private const int PingIntervalMs = 25000;        // server -> client ping (keeps proxies/Cloudflare/IIS from closing idle sockets)
+        private const int IdleTimeoutMs = 90000;         // no frame/pong from client for this long => dead connection, drop it
+        private const int WriteTimeoutMs = 10000;        // a stuck client can no longer freeze broadcasts
+        private const int HandshakeTimeoutMs = 15000;    // half-open / scanner connections are dropped
+        private const int MaxPayloadBytes = 16 * 1024 * 1024;
 
         public Connection(int port)
         {
@@ -66,22 +77,61 @@ namespace BNet.WebSocket.Server
 
         public async Task StartAsync()
         {
-            try
-            {
-                IsRunning = true;
-                _listener.Start();
-                Console.WriteLine($"🚀 WebSocket Server started on port {_port}. Waiting for clients...");
+            IsRunning = true;
 
-                while (IsRunning)
-                {
-                    TcpClient client = await _listener.AcceptTcpClientAsync();
-                    client.NoDelay = true;
-                    _ = Task.Run(async () => await HandleClientAsync(client));
-                }
-            }
-            catch (Exception ex)
+            // AUTO-HEAL: keep-alive / dead connection cleanup
+            _ = Task.Run(KeepAliveLoopAsync);
+
+            // AUTO-HEAL: if the listener ever dies, rebuild it and keep serving
+            while (IsRunning)
             {
-                await SetOnError($"StartAsync: {ex.Message}");
+                try
+                {
+                    _listener = new TcpListener(IPAddress.Any, _port);
+                    _listener.Start();
+                    Console.WriteLine($"🚀 WebSocket Server started on port {_port}. Waiting for clients...");
+
+                    int consecutiveFailures = 0;
+
+                    while (IsRunning)
+                    {
+                        try
+                        {
+                            TcpClient client = await _listener.AcceptTcpClientAsync();
+                            consecutiveFailures = 0;
+
+                            client.NoDelay = true;
+                            try { client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
+
+                            _ = Task.Run(async () => await HandleClientAsync(client));
+                        }
+                        catch (Exception ex)
+                        {
+                            if (!IsRunning) break;
+
+                            await SafeErrorAsync($"Accept: {ex.Message}");
+                            consecutiveFailures++;
+
+                            // a single bad accept must not kill the server; only rebuild the listener if it keeps failing
+                            if (consecutiveFailures >= 5) break;
+                            await Task.Delay(200);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (IsRunning) await SafeErrorAsync($"StartAsync: {ex.Message}");
+                }
+                finally
+                {
+                    try { _listener?.Stop(); } catch { }
+                }
+
+                if (IsRunning)
+                {
+                    Console.WriteLine("♻️ Listener stopped unexpectedly. Restarting in 2 seconds...");
+                    await Task.Delay(2000);
+                }
             }
         }
 
@@ -103,6 +153,46 @@ namespace BNet.WebSocket.Server
             catch (Exception ex)
             {
                 await SetOnError($"StopAsync: {ex.Message}");
+            }
+        }
+
+        private async Task SafeErrorAsync(string message)
+        {
+            try { await SetOnError(message); } catch { }
+        }
+
+        // AUTO-HEAL: ping every client and drop the ones that stopped answering
+        private async Task KeepAliveLoopAsync()
+        {
+            byte[] pingFrame = BuildFrame(0x89, new byte[0]);
+
+            while (IsRunning)
+            {
+                try
+                {
+                    await Task.Delay(PingIntervalMs);
+
+                    var pings = new List<Task>();
+                    foreach (var kv in _clients)
+                    {
+                        var c = kv.Value;
+                        if (!c.IsWebSocket) continue;
+
+                        if ((DateTime.UtcNow - c.LastActivity).TotalMilliseconds > IdleTimeoutMs)
+                        {
+                            // dead / half-open connection: closing the stream ends its read loop and removes it
+                            c.IsAlive = false;
+                            try { c.Stream?.Dispose(); } catch { }
+                            try { kv.Key.Close(); } catch { }
+                            continue;
+                        }
+
+                        pings.Add(WriteFrameAsync(c, pingFrame));
+                    }
+
+                    await Task.WhenAll(pings);
+                }
+                catch { }
             }
         }
 
@@ -137,12 +227,21 @@ namespace BNet.WebSocket.Server
             try
             {
                 var sslStream = new SslStream(stream, false);
-                await sslStream.AuthenticateAsServerAsync(
+                var authTask = sslStream.AuthenticateAsServerAsync(
                     _serverCertificate,
                     false,
                     SslProtocols.Tls12,
                     false
                 );
+
+                // AUTO-HEAL: don't let a stalled TLS handshake hang forever
+                if (await Task.WhenAny(authTask, Task.Delay(HandshakeTimeoutMs)) != authTask)
+                {
+                    try { sslStream.Dispose(); } catch { }
+                    return null;
+                }
+
+                await authTask;
                 return sslStream;
             }
             catch (Exception ex)
@@ -155,7 +254,11 @@ namespace BNet.WebSocket.Server
         private async Task HandleStartupAsync(TcpClient client, MyClients myClient)
         {
             Stream stream = myClient.Stream;
-            string handshakeRequest = await ReadRequestAsync(stream);
+
+            // AUTO-HEAL: handshake timeout
+            var readTask = ReadRequestAsync(stream);
+            if (await Task.WhenAny(readTask, Task.Delay(HandshakeTimeoutMs)) != readTask) return;
+            string handshakeRequest = await readTask;
 
             if (IsWebSocketHandshake(handshakeRequest, out string key))
             {
@@ -167,33 +270,47 @@ namespace BNet.WebSocket.Server
                     myClient.Rooms.Add(roomId);
                 }
 
-                await SetOnConnectedClient(_clients.Count);
+                myClient.IsWebSocket = true;
+                myClient.LastActivity = DateTime.UtcNow;
+
+                try { await SetOnConnectedClient(_clients.Count); } catch { }
 
                 while (client.Connected && myClient.IsAlive)
                 {
-                    var result = await ReadFrameAsync(stream);
+                    var result = await ReadFrameAsync(myClient);
 
                     if (result.IsClosed) break;
+
+                    myClient.LastActivity = DateTime.UtcNow;
+
                     if (result.Payload == null || result.Payload.Length == 0) continue;
 
-                    if (result.Opcode == 1) // Text
+                    // AUTO-HEAL: an exception inside a user handler must not drop the client
+                    try
                     {
-                        string message = Encoding.UTF8.GetString(result.Payload);
-                        await SetOnReceived(message);
+                        if (result.Opcode == 1) // Text
+                        {
+                            string message = Encoding.UTF8.GetString(result.Payload);
+                            await SetOnReceived(message);
 
-                        if (string.IsNullOrEmpty(roomId))
-                            await SendMessageAsync(message);
-                        else
-                            await SendMessageToRoomAsync(roomId, message);
+                            if (string.IsNullOrEmpty(roomId))
+                                await SendMessageAsync(message);
+                            else
+                                await SendMessageToRoomAsync(roomId, message);
+                        }
+                        else if (result.Opcode == 2) // Binary
+                        {
+                            await SetOnBinaryReceived(result.Payload);
+
+                            if (string.IsNullOrEmpty(roomId))
+                                await SendBinaryAsync(result.Payload);
+                            else
+                                await SendBinaryToRoomAsync(roomId, result.Payload);
+                        }
                     }
-                    else if (result.Opcode == 2) // Binary
+                    catch (Exception ex)
                     {
-                        await SetOnBinaryReceived(result.Payload);
-
-                        if (string.IsNullOrEmpty(roomId))
-                            await SendBinaryAsync(result.Payload);
-                        else
-                            await SendBinaryToRoomAsync(roomId, result.Payload);
+                        await SafeErrorAsync($"Handler: {ex.Message}");
                     }
                 }
             }
@@ -212,8 +329,10 @@ namespace BNet.WebSocket.Server
             public bool IsClosed { get; set; }
         }
 
-        private async Task<FrameResult> ReadFrameAsync(Stream stream)
+        private async Task<FrameResult> ReadFrameAsync(MyClients myClient)
         {
+            Stream stream = myClient.Stream;
+
             try
             {
                 byte[] header = await ReadExactBytesAsync(stream, 2);
@@ -235,6 +354,10 @@ namespace BNet.WebSocket.Server
                     if (extLen == null) return new FrameResult { IsClosed = true };
                     payloadLength = BitConverter.ToInt64(extLen.Reverse().ToArray(), 0);
                 }
+
+                // AUTO-HEAL: protect the server from absurd frame sizes
+                if (payloadLength < 0 || payloadLength > MaxPayloadBytes)
+                    return new FrameResult { IsClosed = true };
 
                 byte[] maskingKey = null;
                 if (isMasked)
@@ -263,9 +386,9 @@ namespace BNet.WebSocket.Server
 
                 if (opcode == 9) // Ping -> Respond with Pong
                 {
+                    // FIX: go through WriteFrameAsync so the pong can't interleave with a broadcast write
                     byte[] pongFrame = BuildFrame(0x8A, payload);
-                    await stream.WriteAsync(pongFrame, 0, pongFrame.Length);
-                    await stream.FlushAsync();
+                    await WriteFrameAsync(myClient, pongFrame);
                     return new FrameResult { Opcode = opcode, Payload = new byte[0] };
                 }
 
@@ -330,13 +453,33 @@ namespace BNet.WebSocket.Server
 
         private async Task WriteFrameAsync(MyClients client, byte[] frame)
         {
-            await client.WriteLock.WaitAsync();
+            if (!client.IsAlive) return;
+
+            // AUTO-HEAL: a stuck client can no longer block the lock (and every broadcast) forever
+            bool locked = false;
             try
             {
+                locked = await client.WriteLock.WaitAsync(WriteTimeoutMs);
+                if (!locked)
+                {
+                    client.IsAlive = false;
+                    try { client.Stream?.Dispose(); } catch { }
+                    return;
+                }
+
                 if (client.IsAlive)
                 {
-                    await client.Stream.WriteAsync(frame, 0, frame.Length);
-                    await client.Stream.FlushAsync();
+                    var writeTask = WriteAndFlushAsync(client.Stream, frame);
+                    if (await Task.WhenAny(writeTask, Task.Delay(WriteTimeoutMs)) != writeTask)
+                    {
+                        client.IsAlive = false;
+                        try { client.Stream?.Dispose(); } catch { }
+                        var ignored = writeTask.ContinueWith(t => { var _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                    }
+                    else
+                    {
+                        await writeTask;
+                    }
                 }
             }
             catch
@@ -345,8 +488,14 @@ namespace BNet.WebSocket.Server
             }
             finally
             {
-                client.WriteLock.Release();
+                if (locked) client.WriteLock.Release();
             }
+        }
+
+        private static async Task WriteAndFlushAsync(Stream stream, byte[] frame)
+        {
+            await stream.WriteAsync(frame, 0, frame.Length);
+            await stream.FlushAsync();
         }
 
         private byte[] BuildFrame(byte opcodeByte, byte[] payload)
@@ -510,10 +659,13 @@ namespace BNet.WebSocket.Server
                     client?.Close();
                 }
                 catch { }
-                TotalConnectionsHandled++;
-                await SetOnDisconnectedClient(_clients.Count);
+                Interlocked.Increment(ref _totalHandledCounter);
+                TotalConnectionsHandled = _totalHandledCounter;
+                try { await SetOnDisconnectedClient(_clients.Count); } catch { }
             }
         }
+
+        private int _totalHandledCounter = 0;
 
         #endregion
     }

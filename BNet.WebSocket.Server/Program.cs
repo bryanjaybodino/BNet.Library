@@ -86,21 +86,36 @@ class Program
 
     private static async void ListenForKeyPress()
     {
+        // AUTO-HEAL: Console.ReadKey throws when there is no console (service / redirected input).
+        // In an async void method that would crash the whole process, so guard it.
+        if (Console.IsInputRedirected) return;
+
         while (true)
         {
-            var keyInfo = Console.ReadKey(intercept: true);
-            Console.WriteLine($"Key Pressed: {keyInfo.KeyChar}");
+            try
+            {
+                var keyInfo = Console.ReadKey(intercept: true);
+                Console.WriteLine($"Key Pressed: {keyInfo.KeyChar}");
 
-            if (keyInfo.Key == ConsoleKey.T)
-            {
-                // Send text frame
-                await connection.SendMessageAsync("Text broadcast from server");
+                if (keyInfo.Key == ConsoleKey.T)
+                {
+                    // Send text frame
+                    await connection.SendMessageAsync("Text broadcast from server");
+                }
+                else if (keyInfo.Key == ConsoleKey.B)
+                {
+                    // Send binary frame
+                    byte[] data = Encoding.UTF8.GetBytes("{\"type\":\"server-push\",\"msg\":\"binary broadcast\"}");
+                    await connection.SendBinaryAsync(data);
+                }
             }
-            else if (keyInfo.Key == ConsoleKey.B)
+            catch (InvalidOperationException)
             {
-                // Send binary frame
-                byte[] data = Encoding.UTF8.GetBytes("{\"type\":\"server-push\",\"msg\":\"binary broadcast\"}");
-                await connection.SendBinaryAsync(data);
+                return; // no console available
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Key handler error: " + ex.Message);
             }
         }
     }
